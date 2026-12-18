@@ -56,7 +56,7 @@ public final class Parser {
     }
 
     public static final class Item {
-        public String sku, code1c, brand, model, series;
+        public String sku = "", code1c = "", brand = "", model = "", series = "", category = "";
     }
 
     public static final class Report {
@@ -81,6 +81,8 @@ public final class Parser {
         COL_ALIASES.put("code1c", new String[]{"код 1с", "код evrika", "код эврика", "артикул", "код товара"});
         COL_ALIASES.put("brand", new String[]{"бренд", "brand"});
         COL_ALIASES.put("model", new String[]{"модель", "наименование", "model", "название"});
+        // «=» — точное совпадение заголовка (чтобы «Серия / категория» не путалась с нашей категорией)
+        COL_ALIASES.put("category", new String[]{"=категория", "=группа", "=раздел", "=категория парсинга"});
         COL_ALIASES.put("series", new String[]{"серия", "категория", "series", "product"});
     }
 
@@ -116,6 +118,7 @@ public final class Parser {
     final Map<String, String> headers;
     final Map<String, Object> bodyExtra;
     final String profile;
+    final boolean showAll;
 
     public Parser(String configJson) {
         Map<String, Object> d = Json.obj(Json.parse(DEFAULT_CONFIG_JSON));
@@ -160,6 +163,7 @@ public final class Parser {
         headers = profileHeaders(profile);
         for (Map.Entry<String, Object> e : Json.obj(api.get("extra_headers")).entrySet()) headers.put(e.getKey(), String.valueOf(e.getValue()));
         bodyExtra = Json.obj(api.get("body_extra"));
+        showAll = Boolean.TRUE.equals(c.get("show_without_ours"));
     }
 
     public List<String> ourOrder() { return ourOrder; }
@@ -265,27 +269,44 @@ public final class Parser {
             data = rows;
             log.line("  Заголовки не найдены — используется раскладка B/C/D/G");
         }
+        // все колонки с кодами Kaspi (у одного товара может быть несколько карточек)
+        List<Integer> skuCols = new ArrayList<>();
+        skuCols.add(cols.get("sku"));
+        if (data != rows) {
+            List<Object> header = rows.get(0);
+            for (int idx = 0; idx < header.size(); idx++) {
+                String t = cleanStr(header.get(idx)).toLowerCase(Locale.ROOT);
+                if (idx != cols.get("sku") && (t.contains("код kaspi") || t.contains("код каспи"))) skuCols.add(idx);
+            }
+            if (skuCols.size() > 1) log.line("  Колонок с кодами Kaspi: " + skuCols.size() + " — каждый код опрашивается как отдельная карточка");
+        }
         List<Item> items = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         int skipped = 0;
         for (List<Object> row : data) {
             if (row == null || row.isEmpty()) continue;
-            String sku = extractSku(cell(row, cols, "sku"));
-            if (sku.isEmpty()) {
+            List<String> skus = new ArrayList<>();
+            for (int sc : skuCols) {
+                String sku = sc < row.size() ? extractSku(row.get(sc)) : "";
+                if (!sku.isEmpty() && !skus.contains(sku)) skus.add(sku);
+            }
+            if (skus.isEmpty()) {
                 for (Object c : row) if (c != null && !"".equals(c)) { skipped++; break; }
                 continue;
             }
+            for (String sku : skus) {
             if (!seen.add(sku)) continue;
             Item it = new Item();
             it.sku = sku;
             it.code1c = cleanStr(cell(row, cols, "code1c"));
             it.brand = cleanStr(cell(row, cols, "brand"));
-            if (it.brand.isEmpty()) it.brand = "LEGO";
             it.model = cleanStr(cell(row, cols, "model"));
             it.series = cleanStr(cell(row, cols, "series"));
+            it.category = cleanStr(cell(row, cols, "category"));
             items.add(it);
+            }
         }
-        log.line("  Загружен справочник: " + items.size() + " уникальных товаров"
+        log.line("  Загружен справочник: " + items.size() + " уникальных карточек Kaspi"
                 + (skipped > 0 ? " (пропущено строк без кода Kaspi: " + skipped + ")" : ""));
         return items;
     }
@@ -303,7 +324,8 @@ public final class Parser {
             for (Map.Entry<String, String[]> e : COL_ALIASES.entrySet()) {
                 if (cols.containsKey(e.getKey())) continue;
                 boolean hit = false;
-                for (String a : e.getValue()) if (text.contains(a)) { hit = true; break; }
+                for (String a : e.getValue())
+                    if (a.startsWith("=") ? text.equals(a.substring(1)) : text.contains(a)) { hit = true; break; }
                 if (hit) { cols.put(e.getKey(), idx); break; }
             }
         }
@@ -610,6 +632,7 @@ public final class Parser {
         String series = !item.series.isEmpty() ? item.series : String.valueOf(meta.getOrDefault("category", ""));
 
         Map<String, Object> sm = new LinkedHashMap<>();
+        sm.put("Категория", Catalog.cat(item));
         sm.put("Серия / категория", series);
         sm.put("Brand", item.brand);
         sm.put("Код 1С", item.code1c);
@@ -716,7 +739,7 @@ public final class Parser {
 
     public Report run(List<Item> items, PageFetcher fetcher, Log log, Progress progress, AtomicBoolean cancel) throws InterruptedException {
         long start = System.currentTimeMillis();
-        log.line("Парсинг Kaspi — LEGO");
+        log.line("Парсинг Kaspi");
         log.line("Наши продавцы: " + String.join(", ", ourOrder) + " | основа расчёта: " + String.join(", ", pricing));
         log.line("Потоков: " + workers + " | город: " + cityCode + " | отрыв: " + fmtG(undercutPct) + " %"
                 + (bodyExtra.containsKey("product") ? "" : " | нет api.body_extra.product — Kaspi не пришлёт бонусы"));
@@ -759,20 +782,27 @@ public final class Parser {
             Object[] a = analyzeCard(it, r.offers, meta);
             @SuppressWarnings("unchecked") Map<String, Object> sm = (Map<String, Object>) a[0];
             @SuppressWarnings("unchecked") List<Map<String, Object>> rows = (List<Map<String, Object>>) a[1];
-            if (!Boolean.TRUE.equals(sm.remove("_has_ours"))) { rep.hidden++; continue; }
+            if (!Boolean.TRUE.equals(sm.remove("_has_ours")) && !showAll) { rep.hidden++; continue; }
+            sm.put("_upd", rep.created.getTime());
             rep.summaries.add(sm);
             rep.sellerRows.addAll(rows);
         }
-        rep.summaries.sort(Comparator.<Map<String, Object>, String>comparing(s -> String.valueOf(s.get("Серия / категория")))
-                .thenComparing(s -> String.valueOf(s.get("Model"))));
+        sortSummaries(rep.summaries);
         logStats(rep, log, start);
         return rep;
+    }
+
+    public static void sortSummaries(List<Map<String, Object>> l) {
+        l.sort(Comparator.<Map<String, Object>, String>comparing(s -> String.valueOf(s.get("Категория")).toLowerCase(Locale.ROOT))
+                .thenComparing(s -> String.valueOf(s.get("Серия / категория")))
+                .thenComparing(s -> String.valueOf(s.get("Model"))));
     }
 
     static FetchResult errResult(String e) { FetchResult r = new FetchResult(); r.error = e; return r; }
 
     void logStats(Report rep, Log log, long start) {
-        log.line("  Карточек без наших продавцов (скрыты): " + rep.hidden);
+        if (showAll) log.line("  Показываются и карточки без наших продавцов");
+        else log.line("  Карточек без наших продавцов (скрыты): " + rep.hidden);
         if (!Boolean.FALSE.equals(bonusCfg.get("enabled")) && !rep.sellerRows.isEmpty()) {
             TreeMap<Double, Integer> pcts = new TreeMap<>();
             Set<String> cards = new HashSet<>(), srcs = new TreeSet<>();
@@ -829,7 +859,7 @@ public final class Parser {
 
         XlsxWriter wb = new XlsxWriter();
         XlsxWriter.Sheet ws = wb.addSheet("Сводка");
-        String[] base = {"Серия / категория", "Brand", "Код 1С", "Model", "Код Kaspi", "Продавцов",
+        String[] base = {"Категория", "Серия / категория", "Brand", "Код 1С", "Model", "Код Kaspi", "Продавцов",
                 "Kaspi Min.", "Продавец Kaspi Min.", "Мин. конкурент", "Конкурент с мин. ценой"};
         String[] sub = {"Цена", "Место", "Δ к min", "Δ к конкуренту"};
         String[] tail = {"Лучший из наших", "Мин среди наших", "Максимальная разница",
@@ -910,13 +940,13 @@ public final class Parser {
             ri++;
         }
         double[] tw = {15, 13, 13, 9, 11, 26, 13, 22, 13, 9, 13, 13, 10, 12, 45};
-        double[] bw = {20, 9, 13, 38, 12, 10, 12, 22, 12, 22};
+        double[] bw = {16, 20, 9, 13, 38, 12, 10, 12, 22, 12, 22};
         int wc = 1;
         for (double w : bw) ws.width(wc++, w);
         for (int g = 0; g < ourOrder.size(); g++) for (double w : new double[]{11, 10, 11, 13}) ws.width(wc++, w);
         for (double w : tw) ws.width(wc++, w);
         ws.height(2, 30);
-        ws.freeze("F3");
+        ws.freeze("G3");
         if (!rep.summaries.isEmpty()) ws.autoFilter("A2:" + XlsxWriter.colName(lastCol) + (rep.summaries.size() + 2));
 
         // ── Все продавцы ──

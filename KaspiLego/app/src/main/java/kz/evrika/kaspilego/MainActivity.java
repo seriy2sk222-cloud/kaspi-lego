@@ -2,6 +2,7 @@ package kz.evrika.kaspilego;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
@@ -25,8 +26,10 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
+import android.widget.AutoCompleteTextView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -46,17 +49,24 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import kz.evrika.kaspilego.core.Catalog;
 import kz.evrika.kaspilego.core.Json;
 import kz.evrika.kaspilego.core.Parser;
+import kz.evrika.kaspilego.core.XlsxWriter;
 
 public class MainActivity extends Activity {
 
-    static final int REQ_REFERENCE = 1;
+    static final int REQ_IMPORT = 2;
+    static final String ALL = "Все категории";
     static final String[] FILTERS = {"Все карточки", "Снижать цену", "Можно поднять", "Бонус конкурента выше нашего",
             "Мы не на 1-м месте", "Мы на 1-м месте"};
 
@@ -66,19 +76,24 @@ public class MainActivity extends Activity {
     static AtomicBoolean cancel;
     static final StringBuilder logBuf = new StringBuilder();
     static int progDone, progTotal, progOk;
+    static Catalog catalog;
 
     TextView status, logView, empty;
     ProgressBar progress;
     Button runBtn;
     ListView list;
     EditText search;
-    Spinner filter;
+    Spinner filter, catFilter;
+    final List<String> catNames = new ArrayList<>(), catLabels = new ArrayList<>();
+    Runnable productsRefresh;   // обновить открытый экран «Товары»
+    String productsCat = ALL;   // выбранная там категория
     CardAdapter adapter;
     final List<Map<String, Object>> shown = new ArrayList<>();
 
     // ─── Файлы ───────────────────────────────────────────────────────────
     File configFile() { return new File(getFilesDir(), "config.json"); }
-    File referenceFile() { return new File(getFilesDir(), "reference.xlsx"); }
+    File referenceFile() { return new File(getFilesDir(), "reference.xlsx"); }   // старый загруженный справочник (для переноса)
+    static File catalogFile(Context c) { return new File(c.getFilesDir(), "catalog.json"); }
     File reportJson() { return new File(getFilesDir(), "last_report.json"); }
     File reportXlsx() { return new File(getFilesDir(), "LEGO_Kaspi_prices.xlsx"); }
     SharedPreferences prefs() { return getSharedPreferences("kaspi_lego", MODE_PRIVATE); }
@@ -96,7 +111,7 @@ public class MainActivity extends Activity {
         return o.toByteArray();
     }
 
-    void writeText(File f, String s) throws java.io.IOException {
+    static void writeText(File f, String s) throws java.io.IOException {
         try (OutputStream o = new FileOutputStream(f)) { o.write(s.getBytes(StandardCharsets.UTF_8)); }
     }
 
@@ -108,6 +123,32 @@ public class MainActivity extends Activity {
     InputStream openReference() throws java.io.IOException {
         if (referenceFile().exists()) return new FileInputStream(referenceFile());
         return getAssets().open("reference.xlsx");
+    }
+
+    /** Список товаров. При первом запуске переносится из справочника LEGO в категорию «LEGO». */
+    Catalog catalog() {
+        if (catalog != null) return catalog;
+        File f = catalogFile(this);
+        if (f.exists()) {
+            try { catalog = Catalog.fromJson(readText(f)); return catalog; }
+            catch (Exception e) { toast("Список товаров повреждён: " + e.getMessage()); }
+        }
+        catalog = new Catalog();
+        try (InputStream in = openReference()) {
+            for (Parser.Item it : Parser.loadItems(in, m -> { })) {
+                if (it.category.isEmpty()) it.category = "LEGO";
+                if (it.brand.isEmpty()) it.brand = "LEGO";
+                catalog.items.add(it);
+            }
+        } catch (Exception e) { toast("Справочник не прочитан: " + e.getMessage()); }
+        saveCatalog(this);
+        return catalog;
+    }
+
+    static void saveCatalog(Context c) {
+        if (catalog == null) return;
+        try { writeText(catalogFile(c), catalog.toJson()); }
+        catch (Exception e) { Toast.makeText(c, "Не сохранено: " + e.getMessage(), Toast.LENGTH_LONG).show(); }
     }
 
     // ─── Экран ───────────────────────────────────────────────────────────
@@ -122,7 +163,7 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(Color.WHITE);
 
         TextView title = new TextView(this);
-        title.setText("LEGO на Kaspi — цены и бонусы");
+        title.setText("Kaspi — цены и бонусы");
         title.setTextSize(19);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(0xFF1F4E79);
@@ -138,10 +179,14 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         runBtn = button("Обновить цены", v -> onRun());
         row.addView(runBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
-        row.addView(button("Excel", v -> openExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
-        row.addView(button("Отправить", v -> shareExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(button("Товары", v -> showProducts()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(button("⚙", v -> showSettings()), new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(row);
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.addView(button("Открыть Excel", v -> openExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row2.addView(button("Отправить Excel", v -> shareExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(row2);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setVisibility(View.GONE);
@@ -169,7 +214,14 @@ public class MainActivity extends Activity {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { applyFilter(); }
             @Override public void onNothingSelected(AdapterView<?> p) { }
         });
+        catFilter = new Spinner(this);
+        catFilter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { applyFilter(); }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+        frow.addView(catFilter, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         frow.addView(filter, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(frow);
         search = new EditText(this);
         search.setHint("Поиск: модель, код");
         search.setSingleLine(true);
@@ -179,11 +231,10 @@ public class MainActivity extends Activity {
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) { applyFilter(); }
             @Override public void afterTextChanged(Editable s) { }
         });
-        frow.addView(search, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(frow);
+        root.addView(search);
 
         empty = new TextView(this);
-        empty.setText("Отчёта ещё нет. Нажмите «Обновить цены» — приложение опросит Kaspi по всем карточкам справочника (около 1–3 минут).");
+        empty.setText("Отчёта ещё нет. Проверьте список в «Товары» и нажмите «Обновить цены» — можно выбрать одну или несколько категорий.");
         empty.setPadding(dp(4), dp(20), dp(4), dp(20));
         empty.setTextColor(0xFF666666);
         root.addView(empty);
@@ -241,8 +292,9 @@ public class MainActivity extends Activity {
                     + " · карточек " + report.summaries.size() + " · снижать " + down + " · поднять " + up
                     + (higher > 0 ? " · бонус выше нашего: " + higher : "")
                     + (report.errors.isEmpty() ? "" : " · ошибок " + report.errors.size()));
-        } else status.setText("Справочник: " + (referenceFile().exists() ? "загруженный вами" : "встроенный (462 карточки)"));
+        } else status.setText("Товаров: " + catalog().items.size() + " · категорий: " + catalog().categories().size());
         empty.setVisibility(report == null ? View.VISIBLE : View.GONE);
+        updateCatFilter();
         applyFilter();
     }
 
@@ -252,7 +304,9 @@ public class MainActivity extends Activity {
         if (report != null) {
             String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
             int f = filter.getSelectedItemPosition();
+            String cat = selectedCat();
             for (Map<String, Object> s : report.summaries) {
+                if (cat != null && !cat.equals(catOf(s))) continue;
                 if (!q.isEmpty()) {
                     String hay = (str(s.get("Model")) + " " + str(s.get("Код Kaspi")) + " " + str(s.get("Код 1С")) + " " + str(s.get("Серия / категория"))).toLowerCase(Locale.ROOT);
                     if (!hay.contains(q)) continue;
@@ -268,6 +322,42 @@ public class MainActivity extends Activity {
             }
         }
         adapter.notifyDataSetChanged();
+    }
+
+    static String catOf(Map<String, Object> s) {
+        Object c = s.get("Категория");
+        return c == null || "".equals(c) ? Catalog.NO_CAT : String.valueOf(c);
+    }
+
+    String selectedCat() {
+        int p = catFilter.getSelectedItemPosition();
+        return p <= 0 || p >= catNames.size() ? null : catNames.get(p);
+    }
+
+    /** Пересобирает список категорий в фильтре (по текущему отчёту), сохраняя выбор. */
+    void updateCatFilter() {
+        TreeSet<String> cats = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        if (report != null) for (Map<String, Object> s : report.summaries) cats.add(catOf(s));
+        List<String> names = new ArrayList<>();
+        names.add(ALL);
+        names.addAll(cats);
+        List<String> labels = new ArrayList<>();
+        for (String n : names) {
+            int k = 0;
+            if (report != null) for (Map<String, Object> s : report.summaries) if (n.equals(ALL) || n.equals(catOf(s))) k++;
+            labels.add(n + " (" + k + ")");
+        }
+        if (labels.equals(catLabels)) return;
+        String keep = selectedCat();
+        catNames.clear();
+        catNames.addAll(names);
+        catLabels.clear();
+        catLabels.addAll(labels);
+        ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        catFilter.setAdapter(a);
+        int idx = keep == null ? 0 : Math.max(0, names.indexOf(keep));
+        catFilter.setSelection(idx);
     }
 
     boolean isFirst(Map<String, Object> s) {
@@ -290,24 +380,66 @@ public class MainActivity extends Activity {
             refreshAll();
             return;
         }
+        Catalog c = catalog();
+        if (c.items.isEmpty()) { toast("Список товаров пуст — добавьте товары в «Товары»."); return; }
+        Map<String, Integer> cats = c.categories();
+        if (cats.size() == 1) { startRun(new HashSet<>(cats.keySet())); return; }
+        chooseCategories(cats);
+    }
+
+    /** Диалог выбора категорий для парсинга (выбор запоминается). */
+    void chooseCategories(Map<String, Integer> cats) {
+        final List<String> names = new ArrayList<>(cats.keySet());
+        final String[] labels = new String[names.size()];
+        final boolean[] checked = new boolean[names.size()];
+        Set<String> saved = prefs().getStringSet("run_cats", null);
+        for (int i = 0; i < names.size(); i++) {
+            labels[i] = names.get(i) + " (" + cats.get(names.get(i)) + ")";
+            checked[i] = saved == null || saved.isEmpty() || saved.contains(names.get(i));
+        }
+        AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Какие категории обновить?")
+                .setMultiChoiceItems(labels, checked, (dlg, w, on) -> checked[w] = on)
+                .setPositiveButton("Запустить", (dlg, w) -> {
+                    Set<String> sel = new LinkedHashSet<>();
+                    for (int i = 0; i < names.size(); i++) if (checked[i]) sel.add(names.get(i));
+                    if (sel.isEmpty()) { toast("Не выбрано ни одной категории"); return; }
+                    prefs().edit().putStringSet("run_cats", new HashSet<>(sel)).apply();
+                    startRun(sel);
+                })
+                .setNeutralButton("Все / ничего", null)
+                .setNegativeButton("Отмена", null)
+                .show();
+        d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            boolean all = true;
+            for (boolean b : checked) all &= b;
+            for (int i = 0; i < checked.length; i++) { checked[i] = !all; d.getListView().setItemChecked(i, !all); }
+        });
+    }
+
+    void startRun(Set<String> cats) {
         final Parser parser;
         try { parser = new Parser(configText()); }
         catch (Exception e) { toast("Ошибка в настройках: " + e.getMessage()); return; }
+        final List<Parser.Item> items = catalog().inCategories(cats);
+        final Map<String, String> catOfSku = catalog().skuToCategory();
+        if (items.isEmpty()) { toast("В выбранных категориях нет товаров"); return; }
         synchronized (logBuf) { logBuf.setLength(0); }
-        progDone = 0; progTotal = 0; progOk = 0;
+        log("Категории: " + String.join(", ", cats) + " · товаров: " + items.size());
+        progDone = 0; progTotal = items.size(); progOk = 0;
         cancel = new AtomicBoolean(false);
         final AtomicBoolean myCancel = cancel;
         final Context app = getApplicationContext();
+        final Parser.Report old = report;
         job = new Thread(() -> {
             try {
-                List<Parser.Item> items;
-                try (InputStream in = openReference()) { items = Parser.loadItems(in, this::log); }
-                if (items.isEmpty()) { log("[!] В справочнике нет товаров с кодом Kaspi."); return; }
-                progTotal = items.size();
                 Parser.Report rep = parser.run(items, Parser.HTTP, this::log, (d, t, ok) -> { progDone = d; progTotal = t; progOk = ok; }, myCancel);
+                int kept = mergeOld(rep, old, items, catOfSku);
+                if (kept > 0) log("  Из прошлого отчёта сохранено карточек других категорий: " + kept);
                 try (OutputStream o = new FileOutputStream(reportXlsx())) { Parser.saveExcel(rep, o); }
                 writeText(reportJson(), Parser.reportToJson(rep));
                 report = rep;
+                ui.post(() -> fillNames(app, rep));
                 Uri u = exportToDownloads(app);
                 log("  Excel сохранён: Загрузки/KaspiLEGO/" + prefs().getString("last_name", ""));
                 if (u == null) log("  [!] Не удалось сохранить в «Загрузки» — кнопка «Отправить» всё равно работает.");
@@ -320,6 +452,38 @@ public class MainActivity extends Activity {
         job.start();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         startUiTicker();
+    }
+
+    /** Переносит из прошлого отчёта карточки, которые сейчас не обновлялись (другие категории). */
+    static int mergeOld(Parser.Report rep, Parser.Report old, List<Parser.Item> items, Map<String, String> catOfSku) {
+        if (old == null || !old.ourOrder.equals(rep.ourOrder)) return 0;
+        Set<String> run = new HashSet<>();
+        for (Parser.Item it : items) run.add(it.sku);
+        Set<String> keep = new HashSet<>();
+        for (Map<String, Object> s : old.summaries) {
+            String sku = str(s.get("Код Kaspi"));
+            if (run.contains(sku) || !catOfSku.containsKey(sku)) continue;
+            s.put("Категория", catOfSku.get(sku));
+            if (s.get("_upd") == null) s.put("_upd", old.created.getTime());
+            rep.summaries.add(s);
+            keep.add(sku);
+        }
+        for (Map<String, Object> r : old.sellerRows) if (keep.contains(str(r.get("Код Kaspi")))) rep.sellerRows.add(r);
+        for (String[] e : old.errors) if (!run.contains(e[0]) && catOfSku.containsKey(e[0])) rep.errors.add(e);
+        if (!keep.isEmpty()) Parser.sortSummaries(rep.summaries);
+        return keep.size();
+    }
+
+    /** Товарам без названия подставляем название из карточки Kaspi. */
+    static void fillNames(Context c, Parser.Report rep) {
+        if (catalog == null) return;
+        boolean changed = false;
+        for (Map<String, Object> s : rep.summaries) {
+            Parser.Item it = catalog.find(str(s.get("Код Kaspi")));
+            String m = str(s.get("Model"));
+            if (it != null && it.model.isEmpty() && !m.isEmpty()) { it.model = m; changed = true; }
+        }
+        if (changed) saveCatalog(c);
     }
 
     final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -343,8 +507,19 @@ public class MainActivity extends Activity {
 
     // ─── Excel: Загрузки, открыть, отправить ─────────────────────────────
     Uri exportToDownloads(Context ctx) {
-        try {
-            String name = "LEGO_Kaspi_prices_" + new SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ROOT).format(new Date()) + ".xlsx";
+        String name = "Kaspi_prices_" + new SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ROOT).format(new Date()) + ".xlsx";
+        try (InputStream in = new FileInputStream(reportXlsx())) {
+            Uri u = saveToDownloads(ctx, name, readAll(in));
+            if (u != null) prefs().edit().putString("last_uri", u.toString()).putString("last_name", name).apply();
+            return u;
+        } catch (Exception e) {
+            log("[!] Загрузки: " + e.getMessage());
+            return null;
+        }
+    }
+
+    static Uri saveToDownloads(Context ctx, String name, byte[] data) throws java.io.IOException {
+        {
             ContentResolver cr = ctx.getContentResolver();
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -352,15 +527,11 @@ public class MainActivity extends Activity {
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/KaspiLEGO");
             Uri u = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
             if (u == null) return null;
-            try (OutputStream o = cr.openOutputStream(u); InputStream in = new FileInputStream(reportXlsx())) {
+            try (OutputStream o = cr.openOutputStream(u)) {
                 if (o == null) return null;
-                o.write(readAll(in));
+                o.write(data);
             }
-            prefs().edit().putString("last_uri", u.toString()).putString("last_name", name).apply();
             return u;
-        } catch (Exception e) {
-            log("[!] Загрузки: " + e.getMessage());
-            return null;
         }
     }
 
@@ -393,7 +564,7 @@ public class MainActivity extends Activity {
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType(XLSX);
         i.putExtra(Intent.EXTRA_STREAM, u);
-        i.putExtra(Intent.EXTRA_SUBJECT, "LEGO Kaspi — цены " + new SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.ROOT).format(report != null ? report.created : new Date()));
+        i.putExtra(Intent.EXTRA_SUBJECT, "Kaspi — цены " + new SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.ROOT).format(report != null ? report.created : new Date()));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivity(Intent.createChooser(i, "Отправить отчёт"));
     }
@@ -408,6 +579,10 @@ public class MainActivity extends Activity {
         Object rec = s.get("Рекомендуемая цена");
         TextView head = new TextView(this);
         StringBuilder h = new StringBuilder();
+        h.append("Категория: ").append(catOf(s));
+        if (s.get("_upd") instanceof Number)
+            h.append(" · обновлено ").append(new SimpleDateFormat("dd.MM HH:mm", Locale.ROOT).format(new Date(((Number) s.get("_upd")).longValue())));
+        h.append('\n');
         h.append("Код Kaspi: ").append(sku).append("   1С: ").append(str(s.get("Код 1С"))).append('\n');
         h.append("Лучший из наших: ").append(str(s.get("Лучший из наших")))
          .append(", наш бонус ").append(pct(s.get("Наш бонус, %"))).append('\n');
@@ -507,17 +682,11 @@ public class MainActivity extends Activity {
         final EditText workers = field(box, "Одновременных запросов (1–64)", c.get("max_workers") == null ? "16" : Parser.cleanStr(c.get("max_workers")), true);
         final EditText city = field(box, "Код города Kaspi (Алматы 750000000)", c.get("city_code") == null ? "750000000" : Parser.cleanStr(c.get("city_code")), true);
 
-        TextView ref = new TextView(this);
-        ref.setText("Справочник: " + (referenceFile().exists() ? "загруженный вами (" + referenceFile().length() / 1024 + " КБ)" : "встроенный «Справочник LEGO.xlsx»"));
-        ref.setPadding(0, dp(12), 0, dp(4));
-        box.addView(ref);
-        box.addView(button("Загрузить справочник (.xlsx)", v -> pickReference()));
-        if (referenceFile().exists()) box.addView(button("Вернуть встроенный справочник", v -> {
-            //noinspection ResultOfMethodCallIgnored
-            referenceFile().delete();
-            toast("Будет использоваться встроенный справочник");
-            refreshAll();
-        }));
+        final CheckBox showAll = new CheckBox(this);
+        showAll.setText("Показывать карточки, где нет наших продавцов");
+        showAll.setChecked(Boolean.TRUE.equals(c.get("show_without_ours")));
+        showAll.setPadding(0, dp(10), 0, dp(6));
+        box.addView(showAll);
         box.addView(button("Наши продавцы и API (JSON)…", v -> showJsonEditor()));
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
@@ -530,6 +699,7 @@ public class MainActivity extends Activity {
                         c.put("undercut_pct", Double.parseDouble(under.getText().toString().replace(',', '.').trim()));
                         c.put("max_workers", Long.parseLong(workers.getText().toString().trim()));
                         c.put("city_code", city.getText().toString().trim());
+                        c.put("show_without_ours", showAll.isChecked());
                         writeText(configFile(), Json.pretty(c));
                         toast("Сохранено. Применится при следующем обновлении.");
                     } catch (Exception e) { toast("Не сохранено: " + e.getMessage()); }
@@ -579,29 +749,367 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    void pickReference() {
+    // ─── Экран «Товары» ──────────────────────────────────────────────────
+    void showProducts() {
+        final Dialog dlg = new Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(10), dp(10), dp(10), dp(4));
+        root.setBackgroundColor(Color.WHITE);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(this);
+        title.setTextSize(19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(0xFF1F4E79);
+        top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(button("Закрыть", v -> dlg.dismiss()));
+        root.addView(top);
+
+        LinearLayout bt = new LinearLayout(this);
+        bt.setOrientation(LinearLayout.HORIZONTAL);
+        bt.addView(button("+ Добавить", v -> editItem(null)), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
+        bt.addView(button("Категории", v -> manageCategories()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
+        bt.addView(button("Excel…", v -> excelMenu()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        root.addView(bt);
+
+        final Spinner pCat = new Spinner(this);
+        root.addView(pCat);
+        final EditText pSearch = new EditText(this);
+        pSearch.setHint("Поиск: название, код Kaspi, 1С");
+        pSearch.setSingleLine(true);
+        pSearch.setTextSize(14);
+        root.addView(pSearch);
+
+        final List<Parser.Item> pShown = new ArrayList<>();
+        final List<String> pNames = new ArrayList<>();
+        final BaseAdapter pAdapter = new BaseAdapter() {
+            @Override public int getCount() { return pShown.size(); }
+            @Override public Object getItem(int p) { return pShown.get(p); }
+            @Override public long getItemId(int p) { return p; }
+            @Override public View getView(int pos, View convert, ViewGroup parent) {
+                LinearLayout v;
+                TextView t1, t2;
+                if (convert instanceof LinearLayout) {
+                    v = (LinearLayout) convert;
+                    t1 = (TextView) v.getChildAt(0); t2 = (TextView) v.getChildAt(1);
+                } else {
+                    v = new LinearLayout(MainActivity.this);
+                    v.setOrientation(LinearLayout.VERTICAL);
+                    v.setPadding(dp(4), dp(8), dp(4), dp(8));
+                    t1 = new TextView(MainActivity.this); t1.setTextSize(15); t1.setTextColor(0xFF111111);
+                    t2 = new TextView(MainActivity.this); t2.setTextSize(12); t2.setTextColor(0xFF777777);
+                    v.addView(t1); v.addView(t2);
+                }
+                Parser.Item it = pShown.get(pos);
+                t1.setText(it.model.isEmpty() ? "(название придёт с Kaspi)" : it.model);
+                t2.setText(Catalog.cat(it) + " · Kaspi " + it.sku + (it.code1c.isEmpty() ? "" : " · 1С " + it.code1c)
+                        + (it.brand.isEmpty() ? "" : " · " + it.brand));
+                v.setBackgroundColor(pos % 2 == 0 ? Color.WHITE : 0xFFF7F9FC);
+                return v;
+            }
+        };
+        ListView pList = new ListView(this);
+        pList.setAdapter(pAdapter);
+        pList.setOnItemClickListener((p, v, pos, id) -> editItem(pShown.get(pos)));
+        root.addView(pList, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final Runnable filterList = () -> {
+            pShown.clear();
+            String q = pSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
+            for (Parser.Item it : catalog().items) {
+                if (!ALL.equals(productsCat) && !productsCat.equals(Catalog.cat(it))) continue;
+                if (!q.isEmpty() && !(it.model + " " + it.sku + " " + it.code1c + " " + it.brand).toLowerCase(Locale.ROOT).contains(q)) continue;
+                pShown.add(it);
+            }
+            pAdapter.notifyDataSetChanged();
+            title.setText("Товары: " + pShown.size() + (pShown.size() != catalog().items.size() ? " из " + catalog().items.size() : ""));
+        };
+        productsRefresh = () -> {
+            Map<String, Integer> cats = catalog().categories();
+            if (!ALL.equals(productsCat) && !cats.containsKey(productsCat)) productsCat = ALL;
+            pNames.clear();
+            pNames.add(ALL);
+            pNames.addAll(cats.keySet());
+            List<String> labels = new ArrayList<>();
+            labels.add(ALL + " (" + catalog().items.size() + ")");
+            for (Map.Entry<String, Integer> e : cats.entrySet()) labels.add(e.getKey() + " (" + e.getValue() + ")");
+            ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+            a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            pCat.setAdapter(a);
+            pCat.setSelection(Math.max(0, pNames.indexOf(productsCat)));
+            filterList.run();
+        };
+        pCat.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (pos < pNames.size()) productsCat = pNames.get(pos);
+                filterList.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+        pSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { filterList.run(); }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        productsRefresh.run();
+        dlg.setContentView(root);
+        dlg.setOnDismissListener(d -> { productsRefresh = null; refreshAll(); });
+        dlg.show();
+    }
+
+    void productsChanged() {
+        saveCatalog(this);
+        if (productsRefresh != null) productsRefresh.run();
+    }
+
+    String defaultCat() { return ALL.equals(productsCat) ? "" : productsCat; }
+
+    /** Поле категории с подсказками из существующих категорий. */
+    AutoCompleteTextView catField(LinearLayout box, String label, String value) {
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setPadding(0, dp(8), 0, 0);
+        box.addView(l);
+        final AutoCompleteTextView e = new AutoCompleteTextView(this);
+        e.setSingleLine(true);
+        e.setText(value);
+        e.setHint("например: LEGO, Смартфоны, Пылесосы");
+        e.setThreshold(1);
+        List<String> cats = new ArrayList<>(catalog().categories().keySet());
+        e.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_dropdown_item_1line, cats));
+        e.setOnClickListener(v -> { if (!cats.isEmpty()) e.showDropDown(); });
+        e.setOnFocusChangeListener((v, f) -> { if (f && !cats.isEmpty()) e.post(e::showDropDown); });
+        box.addView(e);
+        return e;
+    }
+
+    /** Добавление (it == null) или правка товара. */
+    void editItem(final Parser.Item it) {
+        final boolean isNew = it == null;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(8), dp(18), dp(8));
+        final EditText skuF = field(box, isNew ? "Ссылки или коды Kaspi — по одной в строке, можно сразу несколько" : "Ссылка или код Kaspi",
+                isNew ? "" : it.sku, false);
+        if (isNew) {
+            skuF.setSingleLine(false);
+            skuF.setMinLines(3);
+            skuF.setGravity(Gravity.TOP);
+            skuF.setHint("https://kaspi.kz/shop/p/...-123456789/");
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            try {
+                ClipData cd = cm.getPrimaryClip();
+                String clip = cd != null && cd.getItemCount() > 0 && cd.getItemAt(0).getText() != null ? cd.getItemAt(0).getText().toString() : "";
+                if (clip.contains("kaspi.kz") && !Parser.extractSku(clip).isEmpty()) skuF.setText(clip.trim());
+            } catch (Exception ignored) { }
+        }
+        final EditText nameF = field(box, "Название (можно пусто — возьмём с Kaspi)", isNew ? "" : it.model, false);
+        final EditText c1F = field(box, "Код 1С (необязательно)", isNew ? "" : it.code1c, false);
+        final EditText brandF = field(box, "Бренд (необязательно)", isNew ? "" : it.brand, false);
+        final AutoCompleteTextView catF = catField(box, "Категория", isNew ? defaultCat() : Catalog.cat(it));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(isNew ? "Новый товар" : "Товар")
+                .setView(sv)
+                .setPositiveButton("Сохранить", null)
+                .setNegativeButton("Отмена", null);
+        if (!isNew) b.setNeutralButton("Удалить", (d, w) -> new AlertDialog.Builder(this)
+                .setMessage("Удалить «" + (it.model.isEmpty() ? it.sku : it.model) + "» из списка?")
+                .setPositiveButton("Удалить", (d2, w2) -> { catalog().items.remove(it); productsChanged(); toast("Удалено"); })
+                .setNegativeButton("Отмена", null).show());
+        final AlertDialog d = b.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String cat = Catalog.cleanCat(catF.getText().toString());
+            String name = nameF.getText().toString().trim(), c1 = c1F.getText().toString().trim(), brand = brandF.getText().toString().trim();
+            if (isNew) {
+                List<String> skus = new ArrayList<>();
+                int bad = 0;
+                for (String line : skuF.getText().toString().split("[\\n\\r\\s,;]+")) {
+                    if (line.trim().isEmpty()) continue;
+                    String sku = Parser.extractSku(line);
+                    if (sku.isEmpty()) bad++;
+                    else if (!skus.contains(sku)) skus.add(sku);
+                }
+                if (skus.isEmpty()) { toast("Не найден код Kaspi. Вставьте ссылку на товар или его код (цифры)."); return; }
+                List<Parser.Item> add = new ArrayList<>();
+                for (String sku : skus) {
+                    Parser.Item n = new Parser.Item();
+                    n.sku = sku;
+                    n.category = cat;
+                    n.brand = brand;
+                    if (skus.size() == 1) { n.model = name; n.code1c = c1; }
+                    add.add(n);
+                }
+                int[] r = catalog().merge(add);
+                productsCat = cat;
+                productsChanged();
+                toast("Добавлено: " + r[0] + (r[1] > 0 ? ", уже были в списке (обновлены): " + r[1] : "") + (bad > 0 ? ", не распознано строк: " + bad : ""));
+            } else {
+                String sku = Parser.extractSku(skuF.getText().toString());
+                if (sku.isEmpty()) { toast("Не найден код Kaspi"); return; }
+                Parser.Item other = catalog().find(sku);
+                if (other != null && other != it) { toast("Товар с кодом " + sku + " уже есть: " + Catalog.cat(other)); return; }
+                it.sku = sku; it.model = name; it.code1c = c1; it.brand = brand; it.category = cat;
+                productsChanged();
+            }
+            d.dismiss();
+        });
+    }
+
+    void manageCategories() {
+        final Map<String, Integer> cats = catalog().categories();
+        if (cats.isEmpty()) { toast("Категорий пока нет — добавьте товар"); return; }
+        final List<String> names = new ArrayList<>(cats.keySet());
+        String[] labels = new String[names.size()];
+        for (int i = 0; i < names.size(); i++) labels[i] = names.get(i) + " (" + cats.get(names.get(i)) + ")";
+        new AlertDialog.Builder(this)
+                .setTitle("Категории — нажмите, чтобы изменить")
+                .setItems(labels, (d, w) -> {
+                    final String name = names.get(w);
+                    new AlertDialog.Builder(this)
+                            .setTitle(name + " (" + cats.get(name) + ")")
+                            .setItems(new String[]{"Переименовать / объединить", "Удалить категорию вместе с товарами"}, (d2, w2) -> {
+                                if (w2 == 0) renameCategory(name);
+                                else new AlertDialog.Builder(this)
+                                        .setMessage("Удалить категорию «" + name + "» и все её товары (" + cats.get(name) + ")?")
+                                        .setPositiveButton("Удалить", (d3, w3) -> {
+                                            int n = catalog().removeCategory(name);
+                                            productsChanged();
+                                            toast("Удалено товаров: " + n);
+                                        })
+                                        .setNegativeButton("Отмена", null).show();
+                            }).show();
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    void renameCategory(String from) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(8), dp(18), dp(8));
+        final AutoCompleteTextView f = catField(box, "Новое название (существующее — товары объединятся)", from);
+        new AlertDialog.Builder(this)
+                .setTitle("Категория «" + from + "»")
+                .setView(box)
+                .setPositiveButton("Сохранить", (d, w) -> {
+                    String to = Catalog.cleanCat(f.getText().toString());
+                    int n = catalog().renameCategory(from, to);
+                    if (productsCat.equals(from)) productsCat = to;
+                    productsChanged();
+                    toast("Перенесено товаров: " + n);
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    void excelMenu() {
+        new AlertDialog.Builder(this)
+                .setTitle("Список товаров и Excel")
+                .setItems(new String[]{"Выгрузить список в Excel", "Импорт из файла Excel (.xlsx)"}, (d, w) -> {
+                    if (w == 0) exportCatalog();
+                    else pickImport();
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    void pickImport() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{XLSX, "application/octet-stream"});
-        try { startActivityForResult(i, REQ_REFERENCE); }
+        try { startActivityForResult(i, REQ_IMPORT); }
         catch (Exception e) { toast("Нет приложения для выбора файла"); }
     }
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != REQ_REFERENCE || res != RESULT_OK || data == null || data.getData() == null) return;
+        if (req != REQ_IMPORT || res != RESULT_OK || data == null || data.getData() == null) return;
         try (InputStream in = getContentResolver().openInputStream(data.getData())) {
             if (in == null) throw new java.io.IOException("файл не открылся");
-            byte[] bytes = readAll(in);
-            List<Parser.Item> items = Parser.loadItems(new java.io.ByteArrayInputStream(bytes), m -> { });
-            if (items.isEmpty()) { toast("В файле не найдено ни одного кода Kaspi — справочник не заменён."); return; }
-            try (OutputStream o = new FileOutputStream(referenceFile())) { o.write(bytes); }
-            toast("Справочник загружен: " + items.size() + " карточек");
-            refreshAll();
+            importItems(Parser.loadItems(in, m -> { }), "файл");
         } catch (Exception e) {
             toast("Не удалось прочитать файл: " + e.getMessage());
+        }
+    }
+
+    void importItems(final List<Parser.Item> items, String source) {
+        if (items.isEmpty()) { toast("В файле не найдено ни одного кода Kaspi (нужна колонка «Код Kaspi» или ссылки)."); return; }
+        int withCat = 0;
+        for (Parser.Item it : items) if (!it.category.isEmpty()) withCat++;
+        final int wc = withCat;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(8), dp(18), dp(8));
+        TextView info = new TextView(this);
+        info.setText("Найдено товаров: " + items.size()
+                + (wc > 0 ? "\nКатегория указана в файле у " + wc + " — она и будет использована." : "")
+                + "\nТовары, которые уже есть в списке (тот же код Kaspi), будут обновлены.");
+        box.addView(info);
+        final AutoCompleteTextView catF = catField(box, wc == items.size() ? "Категория (в файле указана у всех)" : "Категория для товаров" + (wc > 0 ? " без категории в файле" : ""), defaultCat());
+        final CheckBox replace = new CheckBox(this);
+        replace.setText("Заменить: сначала удалить из этой категории все товары");
+        replace.setPadding(0, dp(10), 0, 0);
+        box.addView(replace);
+        new AlertDialog.Builder(this)
+                .setTitle("Импорт: " + source)
+                .setView(box)
+                .setPositiveButton("Импортировать", (d, w) -> {
+                    String cat = Catalog.cleanCat(catF.getText().toString());
+                    for (Parser.Item it : items) if (it.category.isEmpty()) it.category = cat;
+                    int removed = replace.isChecked() ? catalog().removeCategory(cat) : 0;
+                    int[] r = catalog().merge(items);
+                    productsCat = wc == items.size() ? ALL : cat;
+                    productsChanged();
+                    toast("Импорт: добавлено " + r[0] + ", обновлено " + r[1] + (removed > 0 ? " (до этого удалено " + removed + ")" : ""));
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    void exportCatalog() {
+        try {
+            XlsxWriter wb = new XlsxWriter();
+            XlsxWriter.Sheet ws = wb.addSheet("Товары");
+            XlsxWriter.Style head = new XlsxWriter.Style().border(1).bold(true).color("FFFFFF").fill("1F4E79").center(true);
+            XlsxWriter.Style cell = new XlsxWriter.Style().border(1);
+            String[] h = {"Категория", "Наименование", "Бренд", "Код 1С", "Код Kaspi", "Ссылка"};
+            double[] w = {18, 50, 12, 15, 13, 45};
+            for (int c = 0; c < h.length; c++) { ws.set(1, c + 1, h[c], head); ws.width(c + 1, w[c]); }
+            int r = 2;
+            for (Parser.Item it : catalog().items) {
+                Object[] v = {Catalog.cat(it), it.model, it.brand, it.code1c, it.sku, "https://kaspi.kz/shop/p/-" + it.sku + "/"};
+                for (int c = 0; c < v.length; c++) ws.set(r, c + 1, v[c], cell);
+                r++;
+            }
+            ws.freeze("A2");
+            if (r > 2) ws.autoFilter("A1:F" + (r - 1));
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            wb.save(bo);
+            String name = "Kaspi_tovary_" + new SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ROOT).format(new Date()) + ".xlsx";
+            Uri u = saveToDownloads(this, name, bo.toByteArray());
+            if (u == null) { toast("Не удалось сохранить в «Загрузки»"); return; }
+            new AlertDialog.Builder(this)
+                    .setMessage("Список сохранён: Загрузки/KaspiLEGO/" + name + "\nЕго можно править в Excel и загрузить обратно через «Импорт».")
+                    .setPositiveButton("Отправить", (d, x) -> {
+                        Intent i = new Intent(Intent.ACTION_SEND);
+                        i.setType(XLSX);
+                        i.putExtra(Intent.EXTRA_STREAM, u);
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(i, "Отправить список"));
+                    })
+                    .setNegativeButton("Закрыть", null)
+                    .show();
+        } catch (Exception e) {
+            toast("Ошибка выгрузки: " + e.getMessage());
         }
     }
 
@@ -631,7 +1139,7 @@ public class MainActivity extends Activity {
             }
             Map<String, Object> s = shown.get(pos);
             t1.setText(str(s.get("Model")));
-            t2.setText(str(s.get("Код Kaspi")) + " · " + str(s.get("Серия / категория")) + " · продавцов " + str(s.get("Продавцов")));
+            t2.setText(catOf(s) + " · " + str(s.get("Код Kaspi")) + " · " + str(s.get("Серия / категория")) + " · продавцов " + str(s.get("Продавцов")));
 
             android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
             for (String k : report.ourOrder) {
