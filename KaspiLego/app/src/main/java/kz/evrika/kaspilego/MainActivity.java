@@ -61,6 +61,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import kz.evrika.kaspilego.core.Catalog;
+import kz.evrika.kaspilego.core.Compare;
 import kz.evrika.kaspilego.core.Json;
 import kz.evrika.kaspilego.core.Parser;
 import kz.evrika.kaspilego.core.XlsxWriter;
@@ -182,12 +183,13 @@ public class MainActivity extends Activity {
         runBtn = button("Обновить цены", v -> onRun());
         row.addView(runBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
         row.addView(button("Товары", v -> showProducts()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(button("⚙", v -> showSettings()), new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(button("ТОП-4", v -> showCompare()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(row);
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.addView(button("Открыть Excel", v -> openExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(button("Отправить Excel", v -> shareExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row2.addView(button("⚙", v -> showSettings()), new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(row2);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -749,6 +751,222 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Отмена", null)
                 .show();
+    }
+
+    // ─── Экран «ТОП-4»: сравнение с конкурентами ────────────────────────
+    String cmpGroup = null, cmpCat = ALL;
+
+    List<Compare.Group> compareGroups() {
+        try { return Compare.groups(new Parser(configText()).cfg); }
+        catch (Exception e) { return Compare.groups(new Parser(null).cfg); }
+    }
+
+    void showCompare() {
+        if (report == null) { toast("Сначала нажмите «Обновить цены» — сравнение строится по последнему отчёту."); return; }
+        final List<Compare.Group> groups = compareGroups();
+        if (groups.isEmpty()) { toast("Группы сравнения не заданы (compare_groups в настройках JSON)"); return; }
+
+        final Dialog dlg = new Dialog(this, android.R.style.Theme_Material_Light_NoActionBar);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(10), dp(10), dp(10), dp(4));
+        root.setBackgroundColor(Color.WHITE);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(this);
+        title.setTextSize(17);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(0xFF1F4E79);
+        top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(button("Excel", v -> compareExcel(groups)));
+        top.addView(button("Закрыть", v -> dlg.dismiss()));
+        root.addView(top);
+
+        final TextView sub = new TextView(this);
+        sub.setTextSize(12);
+        sub.setTextColor(0xFF666666);
+        root.addView(sub);
+
+        LinearLayout fr = new LinearLayout(this);
+        fr.setOrientation(LinearLayout.HORIZONTAL);
+        final Spinner gSp = new Spinner(this), cSp = new Spinner(this);
+        fr.addView(gSp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        fr.addView(cSp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(fr);
+        final Spinner modeSp = new Spinner(this);
+        ArrayAdapter<String> ma = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
+                new String[]{"Все позиции", "Мы дороже конкурента", "Мы дешевле всех из группы"});
+        ma.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        modeSp.setAdapter(ma);
+        root.addView(modeSp);
+        final EditText q = new EditText(this);
+        q.setHint("Поиск: модель, код");
+        q.setSingleLine(true);
+        q.setTextSize(14);
+        root.addView(q);
+
+        List<String> gl = new ArrayList<>();
+        for (Compare.Group g : groups) gl.add(g.name);
+        ArrayAdapter<String> ga = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, gl);
+        ga.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        gSp.setAdapter(ga);
+        int gi = cmpGroup == null ? 0 : Math.max(0, gl.indexOf(cmpGroup));
+        gSp.setSelection(gi);
+
+        final List<Compare.Row> all = new ArrayList<>(), shownRows = new ArrayList<>();
+        final List<String> cNames = new ArrayList<>();
+        final Compare.Group[] cur = {groups.get(gi)};
+        final BaseAdapter ad = new BaseAdapter() {
+            @Override public int getCount() { return shownRows.size(); }
+            @Override public Object getItem(int p) { return shownRows.get(p); }
+            @Override public long getItemId(int p) { return p; }
+            @Override public View getView(int pos, View convert, ViewGroup parent) {
+                LinearLayout v;
+                TextView t1, t2, t3;
+                if (convert instanceof LinearLayout) {
+                    v = (LinearLayout) convert;
+                    t1 = (TextView) v.getChildAt(0); t2 = (TextView) v.getChildAt(1); t3 = (TextView) v.getChildAt(2);
+                } else {
+                    v = new LinearLayout(MainActivity.this);
+                    v.setOrientation(LinearLayout.VERTICAL);
+                    v.setPadding(dp(4), dp(8), dp(4), dp(8));
+                    t1 = new TextView(MainActivity.this); t1.setTextSize(15); t1.setTypeface(Typeface.DEFAULT_BOLD); t1.setTextColor(0xFF111111);
+                    t2 = new TextView(MainActivity.this); t2.setTextSize(12); t2.setTextColor(0xFF777777);
+                    t3 = new TextView(MainActivity.this); t3.setTextSize(13);
+                    v.addView(t1); v.addView(t2); v.addView(t3);
+                }
+                Compare.Row r = shownRows.get(pos);
+                Compare.Group g = cur[0];
+                t1.setText(str(r.summary.get("Model")));
+                StringBuilder b2 = new StringBuilder(catOf(r.summary) + " · " + str(r.summary.get("Код Kaspi")) + "\n");
+                for (String b : g.base) b2.append(b).append(' ').append(money(r.price.get(b))).append("   ");
+                t2.setText(b2.toString().trim());
+                android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+                for (String c : g.sellers) {
+                    Integer cp = r.price.get(c);
+                    if (cp == null) continue;
+                    if (sb.length() > 0) sb.append('\n');
+                    int st = sb.length();
+                    sb.append(c).append(' ').append(money(cp));
+                    boolean dearer = false;
+                    for (String b : g.base) {
+                        Integer d = Compare.delta(r, b, c);
+                        if (d == null) continue;
+                        sb.append(" · ").append(g.base.size() > 1 ? b + " " : "")
+                          .append(d > 0 ? "дороже на " + money(d) : d < 0 ? "дешевле на " + money(-d) : "равно");
+                        if (d > 0) dearer = true;
+                    }
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(dearer ? 0xFFC00000 : 0xFF2E7D32), st, sb.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                t3.setText(sb);
+                v.setBackgroundColor(pos % 2 == 0 ? Color.WHITE : 0xFFF7F9FC);
+                return v;
+            }
+        };
+        ListView lv = new ListView(this);
+        lv.setAdapter(ad);
+        lv.setOnItemClickListener((p, v, pos, id) -> showCard(shownRows.get(pos).summary));
+        root.addView(lv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final Runnable filter = () -> {
+            shownRows.clear();
+            String qq = q.getText().toString().trim().toLowerCase(Locale.ROOT);
+            int mode = modeSp.getSelectedItemPosition();
+            int dearerCnt = 0;
+            for (Compare.Row r : all) {
+                boolean dearer = false, cheapest = true;
+                for (String b : cur[0].base) for (String c : cur[0].sellers) {
+                    Integer d = Compare.delta(r, b, c);
+                    if (d != null && d > 0) dearer = true;
+                    if (d != null && d >= 0) cheapest = false;
+                }
+                if (dearer) dearerCnt++;
+                if (!ALL.equals(cmpCat) && !cmpCat.equals(catOf(r.summary))) continue;
+                if (!qq.isEmpty() && !(str(r.summary.get("Model")) + " " + str(r.summary.get("Код Kaspi"))).toLowerCase(Locale.ROOT).contains(qq)) continue;
+                if (mode == 1 && !dearer) continue;
+                if (mode == 2 && !cheapest) continue;
+                shownRows.add(r);
+            }
+            ad.notifyDataSetChanged();
+            title.setText(cur[0].name + ": " + shownRows.size());
+            sub.setText(String.join(", ", cur[0].base) + " против " + String.join(", ", cur[0].sellers)
+                    + " · общих карточек " + all.size() + " · мы дороже в " + dearerCnt);
+        };
+        final Runnable load = () -> {
+            all.clear();
+            all.addAll(Compare.rows(report, cur[0]));
+            TreeSet<String> cats = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (Compare.Row r : all) cats.add(catOf(r.summary));
+            cNames.clear();
+            cNames.add(ALL);
+            cNames.addAll(cats);
+            if (!cNames.contains(cmpCat)) cmpCat = ALL;
+            ArrayAdapter<String> ca = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, cNames);
+            ca.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            cSp.setAdapter(ca);
+            cSp.setSelection(cNames.indexOf(cmpCat));
+            filter.run();
+        };
+        gSp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                cur[0] = groups.get(pos);
+                cmpGroup = cur[0].name;
+                load.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+        AdapterView.OnItemSelectedListener re = new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (p == cSp && pos < cNames.size()) cmpCat = cNames.get(pos);
+                filter.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        };
+        cSp.setOnItemSelectedListener(re);
+        modeSp.setOnItemSelectedListener(re);
+        q.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { filter.run(); }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        load.run();
+        dlg.setContentView(root);
+        dlg.show();
+    }
+
+    /** Отдельный Excel: лист на каждую группу (ТОП-4, 2-е кабинеты ТОП-4). */
+    void compareExcel(List<Compare.Group> groups) {
+        try {
+            XlsxWriter wb = new XlsxWriter();
+            for (Compare.Group g : groups) Compare.addSheet(wb, report, g);
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            wb.save(bo);
+            String name = "Kaspi_TOP4_" + new SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ROOT).format(report.created) + ".xlsx";
+            final Uri u = saveToDownloads(this, name, bo.toByteArray());
+            if (u == null) { toast("Не удалось сохранить в «Загрузки»"); return; }
+            new AlertDialog.Builder(this)
+                    .setMessage("Отчёт ТОП-4 сохранён: Загрузки/KaspiLEGO/" + name)
+                    .setPositiveButton("Отправить", (d, x) -> {
+                        Intent i = new Intent(Intent.ACTION_SEND);
+                        i.setType(XLSX);
+                        i.putExtra(Intent.EXTRA_STREAM, u);
+                        i.putExtra(Intent.EXTRA_SUBJECT, "Kaspi ТОП-4 — " + new SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.ROOT).format(report.created));
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(i, "Отправить отчёт ТОП-4"));
+                    })
+                    .setNeutralButton("Открыть", (d, x) -> {
+                        Intent i = new Intent(Intent.ACTION_VIEW);
+                        i.setDataAndType(u, XLSX);
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        try { startActivity(i); } catch (Exception e) { toast("Нет приложения для Excel"); }
+                    })
+                    .setNegativeButton("Закрыть", null)
+                    .show();
+        } catch (Exception e) {
+            toast("Ошибка отчёта: " + e.getMessage());
+        }
     }
 
     // ─── Экран «Товары» ──────────────────────────────────────────────────

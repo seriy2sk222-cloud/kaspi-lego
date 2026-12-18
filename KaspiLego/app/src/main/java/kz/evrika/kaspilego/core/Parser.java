@@ -103,7 +103,11 @@ public final class Parser {
             + "    \"extra_headers\": {},\n"
             + "    \"body_extra\": {\"product\": {}}\n"
             + "  },\n"
-            + "  \"bonus\": {\"enabled\": true, \"percent_path\": \"\", \"amount_path\": \"\", \"price_path\": \"\"}\n"
+            + "  \"bonus\": {\"enabled\": true, \"percent_path\": \"\", \"amount_path\": \"\", \"price_path\": \"\"},\n"
+            + "  \"compare_groups\": {\n"
+            + "    \"ТОП-4\": {\"base\": [\"EVRIKA\"], \"sellers\": [\"Sulpak\", \"Technodom\", \"Mechta\"]},\n"
+            + "    \"2-е кабинеты ТОП-4\": {\"base\": [\"ABC Retail\", \"Easy buy\"], \"sellers\": [\"SuperPrice\", \"PowerPlus\", \"Top-Sale\"]}\n"
+            + "  }\n"
             + "}";
 
     public final Map<String, Object> cfg;
