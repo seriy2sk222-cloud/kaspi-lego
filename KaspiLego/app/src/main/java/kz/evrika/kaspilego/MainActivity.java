@@ -35,6 +35,8 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -862,7 +864,27 @@ public class MainActivity extends Activity {
 
     void productsChanged() {
         saveCatalog(this);
+        pruneReport();
         if (productsRefresh != null) productsRefresh.run();
+        refreshAll();
+    }
+
+    /** Убирает из отчёта товары, которых больше нет в списке, и обновляет их категории. */
+    void pruneReport() {
+        if (report == null || (job != null && job.isAlive())) return;
+        Map<String, String> cats = catalog().skuToCategory();
+        Set<String> keep = new HashSet<>();
+        report.summaries.removeIf(s -> {
+            String sku = str(s.get("Код Kaspi"));
+            if (!cats.containsKey(sku)) return true;
+            s.put("Категория", cats.get(sku));
+            keep.add(sku);
+            return false;
+        });
+        report.sellerRows.removeIf(r -> !keep.contains(str(r.get("Код Kaspi"))));
+        report.errors.removeIf(e -> !cats.containsKey(e[0]));
+        Parser.sortSummaries(report.summaries);
+        try { writeText(reportJson(), Parser.reportToJson(report)); } catch (Exception ignored) { }
     }
 
     String defaultCat() { return ALL.equals(productsCat) ? "" : productsCat; }
@@ -1052,24 +1074,43 @@ public class MainActivity extends Activity {
         TextView info = new TextView(this);
         info.setText("Найдено товаров: " + items.size()
                 + (wc > 0 ? "\nКатегория указана в файле у " + wc + " — она и будет использована." : "")
-                + "\nТовары, которые уже есть в списке (тот же код Kaspi), будут обновлены.");
+                + "\nСейчас в приложении: " + catalog().items.size());
         box.addView(info);
-        final AutoCompleteTextView catF = catField(box, wc == items.size() ? "Категория (в файле указана у всех)" : "Категория для товаров" + (wc > 0 ? " без категории в файле" : ""), defaultCat());
-        final CheckBox replace = new CheckBox(this);
-        replace.setText("Заменить: сначала удалить из этой категории все товары");
-        replace.setPadding(0, dp(10), 0, 0);
-        box.addView(replace);
+        final AutoCompleteTextView catF = wc == items.size() ? null
+                : catField(box, "Категория для товаров" + (wc > 0 ? " без категории в файле" : ""), defaultCat());
+        RadioGroup mode = new RadioGroup(this);
+        mode.setPadding(0, dp(10), 0, 0);
+        final RadioButton all = new RadioButton(this);
+        all.setText("Заменить весь список содержимым файла (старые позиции удаляются)");
+        all.setId(View.generateViewId());
+        final RadioButton cat1 = new RadioButton(this);
+        cat1.setText("Заменить только категории, которые есть в файле");
+        cat1.setId(View.generateViewId());
+        final RadioButton add = new RadioButton(this);
+        add.setText("Только добавить новые и обновить совпадающие");
+        add.setId(View.generateViewId());
+        mode.addView(all); mode.addView(cat1); mode.addView(add);
+        mode.check(all.getId());
+        box.addView(mode);
         new AlertDialog.Builder(this)
                 .setTitle("Импорт: " + source)
                 .setView(box)
                 .setPositiveButton("Импортировать", (d, w) -> {
-                    String cat = Catalog.cleanCat(catF.getText().toString());
+                    String cat = catF == null ? Catalog.NO_CAT : Catalog.cleanCat(catF.getText().toString());
                     for (Parser.Item it : items) if (it.category.isEmpty()) it.category = cat;
-                    int removed = replace.isChecked() ? catalog().removeCategory(cat) : 0;
-                    int[] r = catalog().merge(items);
-                    productsCat = wc == items.size() ? ALL : cat;
+                    int before = catalog().items.size(), removed = 0;
+                    if (all.isChecked()) { removed = before; catalog().items.clear(); }
+                    else if (cat1.isChecked()) {
+                        Set<String> cats = new HashSet<>();
+                        for (Parser.Item it : items) cats.add(Catalog.cat(it));
+                        for (String c : cats) removed += catalog().removeCategory(c);
+                    }
+                    catalog().merge(items);
+                    productsCat = ALL;
                     productsChanged();
-                    toast("Импорт: добавлено " + r[0] + ", обновлено " + r[1] + (removed > 0 ? " (до этого удалено " + removed + ")" : ""));
+                    int now = catalog().items.size();
+                    toast("Импорт выполнен. Было позиций: " + before + ", стало: " + now
+                            + (add.isChecked() ? "" : " (старых удалено " + removed + ", из файла " + items.size() + ")"));
                 })
                 .setNegativeButton("Отмена", null)
                 .show();
