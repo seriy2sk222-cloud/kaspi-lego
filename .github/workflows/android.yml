@@ -23,10 +23,11 @@ jobs:
           gradle-version: '8.9'
 
       - name: Сборка
+        working-directory: KaspiLego
         run: gradle --no-daemon --stacktrace assembleRelease
 
       - name: Переименовать APK
-        run: cp app/build/outputs/apk/release/app-release.apk LEGO_Kaspi.apk
+        run: cp KaspiLego/app/build/outputs/apk/release/app-release.apk LEGO_Kaspi.apk
 
       - uses: actions/upload-artifact@v4
         with:
