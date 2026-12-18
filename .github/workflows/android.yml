@@ -1,26 +1,43 @@
-name: Android CI
+name: Сборка APK
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v4
-    - name: set up JDK 11
-      uses: actions/setup-java@v4
-      with:
-        java-version: '11'
-        distribution: 'temurin'
-        cache: gradle
+      - uses: actions/checkout@v4
 
-    - name: Grant execute permission for gradlew
-      run: chmod +x gradlew
-    - name: Build with Gradle
-      run: ./gradlew build
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Сборка
+        run: gradle --no-daemon assembleRelease
+
+      - name: Переименовать APK
+        run: cp app/build/outputs/apk/release/app-release.apk LEGO_Kaspi.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LEGO_Kaspi-apk
+          path: LEGO_Kaspi.apk
+
+      - name: Выложить в Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LEGO Kaspi, сборка ${{ github.run_number }}
+          files: LEGO_Kaspi.apk
