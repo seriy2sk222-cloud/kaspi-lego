@@ -11,9 +11,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-       - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -23,7 +23,7 @@ jobs:
           gradle-version: '8.9'
 
       - name: Сборка
-        run: gradle --no-daemon assembleRelease
+        run: gradle --no-daemon --stacktrace assembleRelease
 
       - name: Переименовать APK
         run: cp app/build/outputs/apk/release/app-release.apk LEGO_Kaspi.apk
