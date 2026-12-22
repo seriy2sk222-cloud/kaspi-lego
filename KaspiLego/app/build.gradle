@@ -28,6 +28,11 @@ android {
         encoding 'UTF-8'
     }
 
+    lint {
+        // проверки правил Google Play: приложение ставится напрямую, точный будильник нужен для расписания
+        disable 'ExactAlarm', 'ScheduleExactAlarm', 'BatteryLife'
+    }
+
     aaptOptions {
         noCompress 'xlsx'
     }

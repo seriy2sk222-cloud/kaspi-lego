@@ -67,6 +67,10 @@ public final class Parser {
         public double undercutPct;
         public Date created = new Date();
         public int total, hidden;
+        // только на время обработки, в JSON не пишутся: карточки без наших продавцов и неполные ответы
+        public List<Map<String, Object>> hiddenSummaries = new ArrayList<>(), hiddenRows = new ArrayList<>();
+        public Set<String> partial = new HashSet<>();
+        public int withSellers;
     }
 
     static final int MAX_RETRIES = 3, PAGE_LIMIT = 64, MAX_PAGES = 20;
@@ -411,6 +415,7 @@ public final class Parser {
             if (data == null) {
                 if (page == 0) { r.error = err[0]; return r; }
                 r.meta.put("warning", "страница " + (page + 1) + ": " + err[0]);
+                r.meta.put("pageError", Boolean.TRUE);
                 break;
             }
             List<Object> pageOffers = Json.arr(data.get("offers"));
@@ -741,6 +746,17 @@ public final class Parser {
 
     // ─── Полный проход ───────────────────────────────────────────────────
 
+    /** Быстрая проверка связи: ошибка, если не ответила ни одна из трёх карточек; null — Kaspi отвечает. */
+    public String probe(List<Item> items, PageFetcher f, AtomicBoolean cancel) {
+        String err = null;
+        for (int i = 0; i < Math.min(3, items.size()); i++) {
+            String[] e = new String[1];
+            if (fetchPage(f, items.get(i * (items.size() - 1) / 2 % items.size()).sku, 0, e, cancel) != null) return null;
+            err = e[0];
+        }
+        return err;
+    }
+
     public Report run(List<Item> items, PageFetcher fetcher, Log log, Progress progress, AtomicBoolean cancel) throws InterruptedException {
         long start = System.currentTimeMillis();
         log.line("Парсинг Kaspi");
@@ -779,6 +795,8 @@ public final class Parser {
             FetchResult r = results.get(it.sku);
             if (r == null) r = errResult("not fetched");
             Map<String, Object> meta = new HashMap<>(r.meta);
+            if (!r.offers.isEmpty()) rep.withSellers++;
+            if (r.meta.get("pageError") != null) rep.partial.add(it.sku);
             if (r.error != null) rep.errors.add(new String[]{it.sku, it.model, r.error});
             else if (r.offers.isEmpty()) meta.put("warning", "в карточке нет продавцов");
             if (meta.get("warning") != null) log.line("  [!] " + it.sku + ": " + meta.get("warning"));
@@ -786,7 +804,12 @@ public final class Parser {
             Object[] a = analyzeCard(it, r.offers, meta);
             @SuppressWarnings("unchecked") Map<String, Object> sm = (Map<String, Object>) a[0];
             @SuppressWarnings("unchecked") List<Map<String, Object>> rows = (List<Map<String, Object>>) a[1];
-            if (!Boolean.TRUE.equals(sm.remove("_has_ours")) && !showAll) { rep.hidden++; continue; }
+            if (!Boolean.TRUE.equals(sm.remove("_has_ours")) && !showAll) {
+                rep.hidden++;
+                rep.hiddenSummaries.add(sm);
+                rep.hiddenRows.addAll(rows);
+                continue;
+            }
             sm.put("_upd", rep.created.getTime());
             rep.summaries.add(sm);
             rep.sellerRows.addAll(rows);

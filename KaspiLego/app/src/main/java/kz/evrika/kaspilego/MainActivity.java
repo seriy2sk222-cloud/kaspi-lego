@@ -58,7 +58,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import kz.evrika.kaspilego.core.Catalog;
 import kz.evrika.kaspilego.core.Compare;
@@ -74,14 +73,13 @@ public class MainActivity extends Activity {
             "Мы не на 1-м месте", "Мы на 1-м месте"};
 
     // состояние живёт в статике — переживает пересоздание экрана
-    static Parser.Report report;
-    static Thread job;
-    static AtomicBoolean cancel;
+    static volatile Parser.Report report;
     static final StringBuilder logBuf = new StringBuilder();
-    static int progDone, progTotal, progOk;
+    static volatile int progDone, progTotal, progOk;
     static Catalog catalog;
 
-    TextView status, logView, empty;
+    TextView status, logView, empty, schedView;
+    Button changesBtn;
     ProgressBar progress;
     Button runBtn;
     ListView list;
@@ -94,14 +92,16 @@ public class MainActivity extends Activity {
     final List<Map<String, Object>> shown = new ArrayList<>();
 
     // ─── Файлы ───────────────────────────────────────────────────────────
+    static MainActivity visible;      // экран сейчас на виду (тогда системное уведомление о ручном запуске не нужно)
+    static Runnable uiHook;           // фоновый запуск сообщает открытому экрану, что опрос начался или закончился
+
     File configFile() { return new File(getFilesDir(), "config.json"); }
-    File referenceFile() { return new File(getFilesDir(), "reference.xlsx"); }   // старый загруженный справочник (для переноса)
     static File catalogFile(Context c) { return new File(c.getFilesDir(), "catalog.json"); }
     File reportJson() { return new File(getFilesDir(), "last_report.json"); }
     File reportXlsx() { return new File(getFilesDir(), "LEGO_Kaspi_prices.xlsx"); }
     SharedPreferences prefs() { return getSharedPreferences("kaspi_lego", MODE_PRIVATE); }
 
-    String readText(File f) {
+    static String readText(File f) {
         try (InputStream in = new FileInputStream(f)) { return new String(readAll(in), StandardCharsets.UTF_8); }
         catch (Exception e) { return null; }
     }
@@ -115,38 +115,15 @@ public class MainActivity extends Activity {
     }
 
     static void writeText(File f, String s) throws java.io.IOException {
-        try (OutputStream o = new FileOutputStream(f)) { o.write(s.getBytes(StandardCharsets.UTF_8)); }
+        // через временный файл: если процесс убьют посреди записи, старый файл останется целым
+        File tmp = new File(f.getPath() + ".tmp");
+        try (OutputStream o = new FileOutputStream(tmp)) { o.write(s.getBytes(StandardCharsets.UTF_8)); }
+        if (!tmp.renameTo(f)) throw new java.io.IOException("не удалось записать " + f.getName());
     }
 
-    String configText() {
-        String s = readText(configFile());
-        return s == null ? Parser.DEFAULT_CONFIG_JSON : s;
-    }
+    String configText() { return Engine.configText(this); }
 
-    InputStream openReference() throws java.io.IOException {
-        if (referenceFile().exists()) return new FileInputStream(referenceFile());
-        return getAssets().open("reference.xlsx");
-    }
-
-    /** Список товаров. При первом запуске переносится из справочника LEGO в категорию «LEGO». */
-    Catalog catalog() {
-        if (catalog != null) return catalog;
-        File f = catalogFile(this);
-        if (f.exists()) {
-            try { catalog = Catalog.fromJson(readText(f)); return catalog; }
-            catch (Exception e) { toast("Список товаров повреждён: " + e.getMessage()); }
-        }
-        catalog = new Catalog();
-        try (InputStream in = openReference()) {
-            for (Parser.Item it : Parser.loadItems(in, m -> { })) {
-                if (it.category.isEmpty()) it.category = "LEGO";
-                if (it.brand.isEmpty()) it.brand = "LEGO";
-                catalog.items.add(it);
-            }
-        } catch (Exception e) { toast("Справочник не прочитан: " + e.getMessage()); }
-        saveCatalog(this);
-        return catalog;
-    }
+    Catalog catalog() { return Engine.catalog(this); }
 
     static void saveCatalog(Context c) {
         if (catalog == null) return;
@@ -191,6 +168,18 @@ public class MainActivity extends Activity {
         row2.addView(button("Отправить Excel", v -> shareExcel()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(button("⚙", v -> showSettings()), new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(row2);
+        LinearLayout row3 = new LinearLayout(this);
+        row3.setOrientation(LinearLayout.HORIZONTAL);
+        row3.addView(button("Расписание", v -> new AutoScreens(this).showSchedule()), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        changesBtn = button("Изменения", v -> new AutoScreens(this).showChanges());
+        row3.addView(changesBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(row3);
+        schedView = new TextView(this);
+        schedView.setTextSize(12);
+        schedView.setTextColor(0xFF2E75B6);
+        schedView.setPadding(dp(4), 0, 0, dp(2));
+        schedView.setOnClickListener(v -> new AutoScreens(this).showSchedule());
+        root.addView(schedView);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setVisibility(View.GONE);
@@ -251,11 +240,34 @@ public class MainActivity extends Activity {
 
         setContentView(root);
 
-        if (report == null && reportJson().exists()) {
-            try { report = Parser.reportFromJson(readText(reportJson())); } catch (Exception e) { report = null; }
-        }
+        Engine.loadReport(this);
+        Engine.checkMissed(this);
         refreshAll();
-        if (job != null && job.isAlive()) startUiTicker();
+        if (state == null) openFromNotification(getIntent());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        visible = this;
+        uiHook = hook;
+        startUiTicker();
+    }
+
+    @Override
+    protected void onPause() {
+        if (visible == this) visible = null;
+        super.onPause();
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        openFromNotification(i);
+    }
+
+    void openFromNotification(Intent i) {
+        if (i != null && (i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0 && i.getBooleanExtra(Engine.EXTRA_CHANGES, false)) new AutoScreens(this).showChanges();
     }
 
     Button button(String text, View.OnClickListener l) {
@@ -268,7 +280,10 @@ public class MainActivity extends Activity {
     }
 
     void refreshAll() {
-        boolean running = job != null && job.isAlive();
+        boolean running = Engine.running;
+        int fresh = prefs().getInt("unseen", 0);
+        changesBtn.setText(fresh > 0 ? "Изменения (" + fresh + ")" : "Изменения");
+        schedView.setText(Engine.scheduleLine(this));
         runBtn.setText(running ? "Остановить" : "Обновить цены");
         progress.setVisibility(running ? View.VISIBLE : View.GONE);
         if (running) {
@@ -370,17 +385,9 @@ public class MainActivity extends Activity {
     }
 
     // ─── Запуск парсинга ─────────────────────────────────────────────────
-    void log(String msg) {
-        synchronized (logBuf) {
-            if (logBuf.length() > 200000) logBuf.delete(0, 100000);
-            logBuf.append(new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date())).append(' ').append(msg).append('\n');
-        }
-    }
-
     void onRun() {
-        if (job != null && job.isAlive()) {
-            if (cancel != null) cancel.set(true);
-            log("Остановка…");
+        if (Engine.running) {
+            Engine.stop();
             refreshAll();
             return;
         }
@@ -421,41 +428,13 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** Опрос идёт в сервисе — приложение можно свернуть. */
     void startRun(Set<String> cats) {
-        final Parser parser;
-        try { parser = new Parser(configText()); }
+        try { new Parser(configText()); }
         catch (Exception e) { toast("Ошибка в настройках: " + e.getMessage()); return; }
-        final List<Parser.Item> items = catalog().inCategories(cats);
-        final Map<String, String> catOfSku = catalog().skuToCategory();
-        if (items.isEmpty()) { toast("В выбранных категориях нет товаров"); return; }
-        synchronized (logBuf) { logBuf.setLength(0); }
-        log("Категории: " + String.join(", ", cats) + " · товаров: " + items.size());
-        progDone = 0; progTotal = items.size(); progOk = 0;
-        cancel = new AtomicBoolean(false);
-        final AtomicBoolean myCancel = cancel;
-        final Context app = getApplicationContext();
-        final Parser.Report old = report;
-        job = new Thread(() -> {
-            try {
-                Parser.Report rep = parser.run(items, Parser.HTTP, this::log, (d, t, ok) -> { progDone = d; progTotal = t; progOk = ok; }, myCancel);
-                int kept = mergeOld(rep, old, items, catOfSku);
-                if (kept > 0) log("  Из прошлого отчёта сохранено карточек других категорий: " + kept);
-                try (OutputStream o = new FileOutputStream(reportXlsx())) { Parser.saveExcel(rep, o); }
-                writeText(reportJson(), Parser.reportToJson(rep));
-                report = rep;
-                ui.post(() -> fillNames(app, rep));
-                Uri u = exportToDownloads(app);
-                log("  Excel сохранён: Загрузки/KaspiLEGO/" + prefs().getString("last_name", ""));
-                if (u == null) log("  [!] Не удалось сохранить в «Загрузки» — кнопка «Отправить» всё равно работает.");
-            } catch (InterruptedException e) {
-                log("Остановлено.");
-            } catch (Throwable e) {
-                log("[!] Ошибка: " + e);
-            }
-        }, "kaspi-parser");
-        job.start();
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        startUiTicker();
+        if (catalog().inCategories(cats).isEmpty()) { toast("В выбранных категориях нет товаров"); return; }
+        try { RunService.start(this, new ArrayList<>(cats), false); }
+        catch (Exception e) { toast("Не удалось запустить: " + e.getMessage()); }
     }
 
     /** Переносит из прошлого отчёта карточки, которые сейчас не обновлялись (другие категории). */
@@ -490,6 +469,7 @@ public class MainActivity extends Activity {
         if (changed) saveCatalog(c);
     }
 
+    final Runnable hook = this::startUiTicker;
     final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
     void startUiTicker() {
@@ -497,8 +477,10 @@ public class MainActivity extends Activity {
         ui.post(new Runnable() {
             @Override public void run() {
                 refreshAll();
-                if (job != null && job.isAlive()) ui.postDelayed(this, 500);
-                else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (Engine.running) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    ui.postDelayed(this, 500);
+                } else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
         });
     }
@@ -506,22 +488,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
+        if (uiHook == hook) uiHook = null;
         super.onDestroy();
     }
 
     // ─── Excel: Загрузки, открыть, отправить ─────────────────────────────
-    Uri exportToDownloads(Context ctx) {
-        String name = "Kaspi_prices_" + new SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ROOT).format(new Date()) + ".xlsx";
-        try (InputStream in = new FileInputStream(reportXlsx())) {
-            Uri u = saveToDownloads(ctx, name, readAll(in));
-            if (u != null) prefs().edit().putString("last_uri", u.toString()).putString("last_name", name).apply();
-            return u;
-        } catch (Exception e) {
-            log("[!] Загрузки: " + e.getMessage());
-            return null;
-        }
-    }
-
     static Uri saveToDownloads(Context ctx, String name, byte[] data) throws java.io.IOException {
         {
             ContentResolver cr = ctx.getContentResolver();
@@ -543,12 +514,12 @@ public class MainActivity extends Activity {
 
     Uri lastExcel() {
         String s = prefs().getString("last_uri", null);
-        if (s == null) return null;
+        if (s == null) return reportXlsx().exists() ? Engine.exportToDownloads(this) : null;
         Uri u = Uri.parse(s);
         try (InputStream in = getContentResolver().openInputStream(u)) { return in == null ? null : u; }
         catch (Exception e) {
             // файл удалили из «Загрузок» — сохраним заново
-            return reportXlsx().exists() ? exportToDownloads(this) : null;
+            return reportXlsx().exists() ? Engine.exportToDownloads(this) : null;
         }
     }
 
@@ -1089,7 +1060,7 @@ public class MainActivity extends Activity {
 
     /** Убирает из отчёта товары, которых больше нет в списке, и обновляет их категории. */
     void pruneReport() {
-        if (report == null || (job != null && job.isAlive())) return;
+        if (report == null || Engine.running) return;
         Map<String, String> cats = catalog().skuToCategory();
         Set<String> keep = new HashSet<>();
         report.summaries.removeIf(s -> {
@@ -1240,6 +1211,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Сохранить", (d, w) -> {
                     String to = Catalog.cleanCat(f.getText().toString());
                     int n = catalog().renameCategory(from, to);
+                    Engine.renameScheduled(this, from, to);
                     if (productsCat.equals(from)) productsCat = to;
                     productsChanged();
                     toast("Перенесено товаров: " + n);
